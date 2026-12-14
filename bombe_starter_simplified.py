@@ -49,7 +49,16 @@ def crib_alignments(ciphertext: str, crib: str) -> list[int]:
     # TODO 1: Slide the crib over the ciphertext. Discard every offset
     # with any plaintext/ciphertext letter collision (Enigma never
     # enciphers a letter to itself). Return sorted zero-based offsets.
-    raise NotImplementedError('TODO 1: crib_alignments')
+    cipher_norm = normalize(ciphertext)
+    crib_norm = normalize(crib)
+    if not crib_norm or len(crib_norm) > len(cipher_norm):
+        return []
+    valid_offsets = []
+    for offset in range(len(cipher_norm) - len(crib_norm) + 1):
+        window = cipher_norm[offset:offset + len(crib_norm)]
+        if all(p != c for p, c in zip(crib_norm, window)):
+            valid_offsets.append(offset)
+    return valid_offsets
 
 
 class CribMenu:
@@ -89,12 +98,20 @@ class CribMenu:
     def degrees(self) -> dict[str, int]:
         """Count incident edges; a repeated letter may make a useful test letter."""
         # TODO 2: Return the incident edge count for each letter.
-        raise NotImplementedError('TODO 2: CribMenu.degrees')
+        counts: Counter[str] = Counter()
+        for _, p, c in self._edges:
+            counts[p] += 1
+            counts[c] += 1
+        return dict(counts)
 
     def suggested_test_letter(self) -> str:
         """Choose a frequently occurring letter in the menu (ties alphabetical)."""
         # TODO 2: Prefer the highest-degree letter; alphabetically on ties.
-        raise NotImplementedError('TODO 2: suggested_test_letter')
+        deg_map = self.degrees()
+        if not deg_map:
+            raise ValueError('Menu has no edges')
+        highest = max(deg_map.values())
+        return min(letter for letter, deg in deg_map.items() if deg == highest)
 
 
 def _core_tables(order: tuple[str, str, str], positions: str, last_index: int) -> list[tuple[int, ...]]:
@@ -110,7 +127,40 @@ def _core_tables(order: tuple[str, str, str], positions: str, last_index: int) -
     #   * for every contact x=0..25, calculate rotor-only transformation
     #     R_i(x) using forward rotor trip, reflector, backward rotor trip
     # Return a list of length last_index+1, each a tuple of 26 indices.
-    raise NotImplementedError('TODO 4: _core_tables')
+    if last_index < 0:
+        return []
+    if not isinstance(order, (tuple, list)) or len(order) != 3 or len(set(order)) != 3:
+        raise ValueError('Order must specify three distinct rotor names')
+    if not isinstance(positions, str) or len(positions) != 3:
+        raise ValueError('Positions must be three letters')
+    pos_upper = positions.upper()
+    rotors = []
+    for name, ch in zip(order, pos_upper):
+        if name not in ROTOR_SPECS:
+            raise ValueError(f'Unknown rotor: {name}')
+        wiring, notch = ROTOR_SPECS[name]
+        rotors.append(Rotor(name, wiring, notch, position=ch))
+    left, middle, right = rotors
+    reflector = Reflector(REFLECTOR_B)
+
+    tables: list[tuple[int, ...]] = []
+    for _ in range(last_index + 1):
+        right_at_notch = right.at_notch
+        middle_at_notch = middle.at_notch
+        right.advance()
+        if right_at_notch or middle_at_notch:
+            middle.advance()
+        if middle_at_notch:
+            left.advance()
+
+        row = []
+        for x in range(26):
+            sig = left.forward(middle.forward(right.forward(x)))
+            sig = reflector.reflect(sig)
+            sig = right.backward(middle.backward(left.backward(sig)))
+            row.append(sig)
+        tables.append(tuple(row))
+    return tables
 
 
 def _assign(mapping: dict[str, str], a: str, b: str) -> bool:
@@ -169,7 +219,34 @@ class BombeSimulator:
         # Decrypt from index 0, since stepping before the crib still matters.
         # Return ALL matches as (order_tuple, windows, offset), in exploration
         # order, not just the first match.
-        raise NotImplementedError('TODO 3: search_no_plugboard')
+        order_candidates = (
+            list(permutations(ROTOR_SPECS.keys(), 3))
+            if orders is None
+            else [tuple(o) for o in orders]
+        )
+        position_candidates = (
+            [''.join(p) for p in product(ALPHABET, repeat=3)]
+            if positions is None
+            else [p.upper() for p in positions]
+        )
+        offset_candidates = (
+            self.alignments()
+            if offsets is None
+            else list(offsets)
+        )
+
+        crib_len = len(self._crib)
+        matches: list[tuple[tuple[str, str, str], str, int]] = []
+        for order_tuple in order_candidates:
+            for pos_str in position_candidates:
+                for off in offset_candidates:
+                    if not isinstance(off, int) or off < 0 or off + crib_len > len(self._ciphertext):
+                        continue
+                    machine = make_machine(positions=pos_str, pairs=(), order=order_tuple)
+                    decoded = machine.process_text(self._ciphertext[:off + crib_len])
+                    if decoded[off:off + crib_len] == self._crib:
+                        matches.append((order_tuple, pos_str, off))
+        return matches
 
     def propagate(self, menu: CribMenu, order: tuple[str, str, str], positions: str,
                   test_letter: str, guessed_partner: str, max_pairs: int = 10) -> dict:
@@ -190,7 +267,64 @@ class BombeSimulator:
         # ValueError. Reject > max_pairs nontrivial swaps.
         # Return partial mapping, pair list, fixed letters, and counts of
         # checked / unresolved menu edges (see instructor specification).
-        raise NotImplementedError('TODO 5: BombeSimulator.propagate')
+        if not isinstance(test_letter, str) or len(test_letter) != 1 or test_letter.upper() not in ALPHABET:
+            raise ValueError('Test letter must be a single A-Z letter')
+        if not isinstance(guessed_partner, str) or len(guessed_partner) != 1 or guessed_partner.upper() not in ALPHABET:
+            raise ValueError('Guessed partner must be a single A-Z letter')
+
+        t_let = test_letter.upper()
+        g_let = guessed_partner.upper()
+        pos_upper = positions.upper()
+
+        max_idx = max((edge[0] for edge in menu.edges), default=-1)
+        tables = _core_tables(order, pos_upper, max_idx) if max_idx >= 0 else []
+
+        mapping: dict[str, str] = {}
+
+        def assign_pair(a: str, b: str) -> bool:
+            did_change = _assign(mapping, a, b)
+            if _pair_count(mapping) > max_pairs:
+                raise ValueError('Exceeded maximum plugboard pairs')
+            return did_change
+
+        assign_pair(t_let, g_let)
+
+        while True:
+            progressed = False
+            for idx, p_let, c_let in menu.edges:
+                r_perm = tables[idx]
+                if p_let in mapping:
+                    sp = mapping[p_let]
+                    sc = ALPHABET[r_perm[ALPHABET.index(sp)]]
+                    if assign_pair(c_let, sc):
+                        progressed = True
+                if c_let in mapping:
+                    sc = mapping[c_let]
+                    sp = ALPHABET[r_perm[ALPHABET.index(sc)]]
+                    if assign_pair(p_let, sp):
+                        progressed = True
+            if not progressed:
+                break
+
+        checked_edges = sum(
+            1 for _, p_let, c_let in menu.edges
+            if p_let in mapping and c_let in mapping
+        )
+        unresolved_edges = len(menu.edges) - checked_edges
+        pairs = tuple(sorted(f'{a}{b}' for a, b in mapping.items() if a < b))
+        fixed = tuple(sorted(k for k, v in mapping.items() if k == v))
+
+        return {
+            'positions': pos_upper,
+            'test_letter': t_let,
+            'guessed_partner': g_let,
+            'mapping': dict(mapping),
+            'pairs': pairs,
+            'fixed': fixed,
+            'pair_count': _pair_count(mapping),
+            'checked_edges': checked_edges,
+            'unresolved_edges': unresolved_edges,
+        }
 
     def run_menu(self, menu: CribMenu, order: tuple[str, str, str],
                  positions_to_try, test_letter: str | None = None,
@@ -203,7 +337,23 @@ class BombeSimulator:
         # TODO 6: For each candidate starting window and each hypothesized
         # partner, call propagate(). Discard contradictions and report all
         # surviving partial hypotheses. Never claim they are complete keys.
-        raise NotImplementedError('TODO 6: BombeSimulator.run_menu')
+        chosen_test = menu.suggested_test_letter() if test_letter is None else test_letter.upper()
+        stops: list[dict] = []
+        for pos in positions_to_try:
+            for partner in partners:
+                try:
+                    result = self.propagate(
+                        menu,
+                        order,
+                        pos,
+                        chosen_test,
+                        partner,
+                        max_pairs=max_pairs,
+                    )
+                except ValueError:
+                    continue
+                stops.append(result)
+        return stops
 
 
 class CandidateChecker:
@@ -220,7 +370,21 @@ class CandidateChecker:
         # TODO 7: Build a fresh completed Phase 1 machine with ALL proposed
         # plugboard pairs, decrypt the ciphertext, and check its crib slice.
         # Return a dict matching the documented instructor interface.
-        raise NotImplementedError('TODO 7: CandidateChecker.check')
+        order_tuple = tuple(order)
+        pos_upper = positions.upper()
+        pair_tuple = tuple(pairs)
+        machine = make_machine(positions=pos_upper, pairs=pair_tuple, order=order_tuple)
+        plaintext = machine.process_text(self._ciphertext)
+        off = self.menu.offset
+        crib_text = self.menu.crib
+        matches_crib = (plaintext[off:off + len(crib_text)] == crib_text)
+        return {
+            'order': order_tuple,
+            'positions': pos_upper,
+            'pairs': pair_tuple,
+            'plaintext': plaintext,
+            'matches_crib': matches_crib,
+        }
 
 
 def main():
@@ -235,3 +399,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+    
