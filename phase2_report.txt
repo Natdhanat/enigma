@@ -1,0 +1,49 @@
+Phase 2 Codebreaking Report (Simplified Bombe Simulator)
+=========================================================
+
+Scope and Assumptions
+---------------------
+- Model: Simplified Enigma I with rotors I, II, III, Reflector B, and all ring
+  settings fixed at A.
+- Normalization: Uppercase A-Z only; zero-based message indices.
+- Disclaimer: This software is a pedagogical Bombe-inspired simulator, not an
+  electromechanical Turing-Welchman Bombe replica. Partial stops are hypotheses,
+  not proven complete keys.
+
+Case A / Intercept A (No Plugboard)
+-----------------------------------
+- Ciphertext: CLLRHUOGSYSDBJNMEBPBEVSGHYBSB
+- Crib: WETTERVORHERSAGE (offset 0)
+- Rotor order: I-II-III, plugboard disabled
+- Valid alignments: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+- Exhaustive search (17,576 starting windows at offset 0 and across valid
+  alignments): returns a single matching configuration (('I', 'II', 'III'), 'QWE', 0).
+- Full decryption & verification: Decrypting the entire ciphertext with
+  order=('I', 'II', 'III'), positions='QWE', pairs=() recovers the crib at
+  offset 0 and produces a coherent message continuation.
+- Timing: Exhaustive search over 17,576 positions runs in under a second in
+  standard Python when instantiating one machine per candidate configuration.
+
+Case B / Intercept B (Unknown Plugboard, Guided Windows)
+------------------------------------------------------
+- Ciphertext: PBFOFEPATRCLANWUMDYLLECSCMBTU
+- Crib: WETTERVORHERSAGE (offset 0)
+- Rotor order: I-II-III, candidate windows: AAA, PRA, ZZZ, up to 10 plugboard pairs
+- Menu & propagation: CribMenu(offset=0) builds position-labeled edges;
+  suggested_test_letter() selects the highest-degree letter (breaking ties
+  alphabetically). For each candidate window, propagate() tests all 26 partner
+  hypotheses (including self/unplugged), enforcing reciprocal swaps S(a)=b and
+  S(b)=a and rejecting contradictions or >10 pairs.
+- Partial stops & verification: run_menu() returns surviving partial hypotheses
+  without claiming they are complete keys. Passing propagated constraints along
+  visited edges does not fix unvisited pairs or guarantee full-message recovery
+  until all remaining pairs are supplied and checked with CandidateChecker.
+
+Observations and Limitations
+----------------------------
+- Short cribs increase false positives / nonunique rotor window matches.
+- Partial Bombe stops only reflect locally propagated constraints; unvisited menu
+  edges or additional plugboard pairs require full candidate checking.
+- Timing is fast for fixed rotor order and 26^3 windows, but expands by 3! = 6
+  when rotor order is unknown and grows combinatorially if full plugboard boards
+  are enumerated rather than propagated from constraints.
